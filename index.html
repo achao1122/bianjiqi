@@ -1,0 +1,1120 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Editor</title>
+
+<style>
+* {
+  box-sizing: border-box;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+html, body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  background: #fff;
+}
+
+#editor {
+  --editor-font-size: 24px;
+  --editor-line-height: 1.6;
+
+  width: 100%;
+  height: 100%;
+  padding: 20px;
+  padding-bottom: calc(20px + var(--keyboard-space, 0px));
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  font-family: monospace;
+  font-size: var(--editor-font-size);
+  line-height: var(--editor-line-height);
+  color: #222;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+#cursor,
+.cursor-copy {
+  width: 0.42em;
+  height: 2em;
+  background: #438BFF;
+  clip-path: polygon(
+    15% 0,
+    85% 0,
+    85% 25%,
+    65% 25%,
+    65% 75%,
+    85% 75%,
+    85% 100%,
+    15% 100%,
+    15% 75%,
+    35% 75%,
+    35% 25%,
+    15% 25%
+  );
+  animation: blink 1s step-end infinite;
+  pointer-events: none;
+}
+
+#cursor {
+  display: inline-block;
+  vertical-align: 0;
+  margin-top: -0.5em;
+  margin-bottom: -0.5em;
+}
+
+
+/* 第二分类：临时光标复制体 */
+
+.cursor-copy {
+  position: fixed;
+  display: block;
+  margin: 0;
+  z-index: 200;
+}
+
+.cursor-copy {
+  animation: none;
+}
+
+#selection {
+  background: #b8d7ff;
+}
+
+@keyframes blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+#keyboard {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0.01;
+  font-size: 16px;
+  pointer-events: none;
+}
+
+#toast {
+  position: fixed;
+  left: 50%;
+  bottom: 48px;
+  transform: translateX(-50%) scale(1);
+  padding: 8px 16px;
+  border-radius: 16px;
+  background: rgba(30,30,30,0.85);
+  color: #fff;
+  font-size: 14px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s, transform 0.15s;
+  z-index: 100;
+}
+#toast.show {
+  opacity: 1;
+  transform: translateX(-50%) scale(1);
+}
+#toast.pop {
+  opacity: 1;
+  transform: translateX(-50%) scale(1.25);
+}
+</style>
+</head>
+
+<body>
+
+<div id="editor"></div>
+<div id="toast"></div>
+
+<textarea
+  id="keyboard"
+  autocapitalize="off"
+  autocomplete="off"
+  spellcheck="false"
+></textarea>
+
+<script>
+/* 
+======== AI 助手最高执行规则（每次修改前必须完整阅读并遵守） ========
+本段是写给后续接手本代码的 AI 助手的长期工作指令，不是页面展示内容。
+本项目是从零构建的 iPad 自研编辑器内核，不是普通网页编辑器。修改代码时，必须以完整的内核架构为基础进行思考，理解现有状态管理、输入桥接、光标、选区、渲染和事件之间的关系。
+每次修改前先分析现有架构和功能依赖，从根本上解决问题。禁止随意堆叠代码、重复实现已有功能、添加临时补丁或破坏现有模块。优先优化现有架构，以最少的代码实现目标，确保各模块职责清晰、逻辑统一、长期可扩展。
+本代码后续新增或修改的界面与功能只以 iPad 为适配目标。不要为了电脑或手机另做适配。
+所有修改不要引入任何的外部依赖。
+用户提出要后要直接修改并交付，而不是指导修改，如果是以代码发送就以代码交付，如果是以文件上传，就以文件交付。
+以上规则不可以删除。
+ ======= AI 助手最高执行规则结束（交付时本条注释不可以删除） =========
+*/
+
+const editor = document.getElementById('editor');
+const keyboard = document.getElementById('keyboard');
+const toastEl = document.getElementById('toast');
+
+const anchor = '\u200B';
+
+// ======================================================
+// 手势系统架构规范
+// 当前仅定义设计规则，不实现手势，不注册触摸事件。
+// 后续所有手势功能必须遵守以下模块职责。
+// ======================================================
+
+/*
+一、整体结构
+
+手势系统分为三个类别、五个职责模块：
+
+1. GestureInput
+   负责左右屏幕区域的触摸采集和触摸身份追踪。
+
+2. GestureMode
+   负责左手手指数识别和手势类别切换。
+
+3. GestureRecorder
+   负责右手轨迹记录，支持单笔画和多笔画。
+
+4. GestureRecognizer
+   负责识别轨迹，并匹配对应类别中的手势。
+
+5. GestureActions
+   负责执行编辑器操作。
+
+数据流：
+
+触摸采集
+   ↓
+左手模式管理
+   ↓
+右手轨迹记录
+   ↓
+手势识别
+   ↓
+操作执行
+
+二、屏幕区域规则
+
+屏幕以水平方向的中线划分为两个独立区域：
+
+左半屏：控制区。
+右半屏：手势绘制区。
+
+左右区域分别管理触摸身份，不能只依赖 touches.length
+判断左右手状态。
+
+每根手指根据初始按下位置确定所属区域，
+后续移动不能改变其所属区域。
+
+左手负责开启、维持和切换手势模式。
+右手负责绘制手势。
+
+没有左手有效触摸时，右手不能执行手势。
+
+三、左手模式分类
+
+三种模式互相独立，不存在逐级进入关系。
+
+模式 0：没有左手触摸，手势系统关闭。
+模式 1：左手一根手指，使用第一类手势。
+模式 2：左手两根手指，使用第二类手势。
+模式 3：左手三根手指，使用第三类手势。
+
+必须支持首次直接按下：
+一根手指、两根手指、三根手指。
+
+不能要求双指和三指先经过单指模式。
+
+左手手指数量实时变化：
+1 → 2 → 3
+3 → 2 → 1
+
+不需要全部抬手重新进入。
+
+左手全部抬起才关闭手势系统。
+
+左手模式变化不能重置右手触摸身份，
+也不能破坏正在记录的轨迹。
+
+四、右手轨迹规则
+
+右手每次独立绘制称为一个笔画。
+
+一笔画手势：
+由一条连续轨迹组成。
+
+多笔画手势：
+由多条独立轨迹组成，按照绘制顺序组合识别。
+
+笔画之间必须能够区分，不能把两次独立手势
+错误合并为一个多笔画手势。
+
+识别到确定的完整手势后立即执行。
+尚未完成的多笔画手势必须保留必要轨迹，
+等待后续笔画，不得提前误执行。
+
+每个完整手势执行后，清理本次识别数据，
+准备接收下一次手势。
+
+左手持续按下期间，可以无限次连续使用手势。
+
+五、模式与轨迹的关系
+
+每次完整手势开始时，记录当前左手模式。
+
+一个多笔画手势的所有笔画共享同一个模式，
+不能在中途切换类别后，把不同类别的笔画混合识别。
+
+左手模式发生变化时：
+当前已经开始的完整手势保持原模式；
+下一次完整手势使用最新模式。
+
+这样可以避免模式变化破坏正在绘制的手势。
+
+六、手势注册规则
+
+每个手势必须明确属于以下一种类别：
+
+第一类：左手单指。
+第二类：左手双指。
+第三类：左手三指。
+
+每个手势注册项只负责声明：
+
+- 手势标识
+- 所属类别
+- 轨迹识别规则
+- 对应操作
+
+相同轨迹可以在不同类别中注册不同操作。
+
+例如：
+
+第一类 + 圆形 = 全选
+第二类 + 圆形 = 复制
+第三类 + 圆形 = 粘贴
+
+不得在触摸监听、轨迹采集和编辑器操作中
+重复编写手势判断。
+
+七、编辑器操作规则
+
+GestureActions 只能调用编辑器已有的状态和操作入口。
+
+文字插入、删除、替换、选区和光标管理，
+必须继续使用编辑器现有内核。
+
+禁止在手势代码中重新实现一套文字编辑逻辑。
+
+手势识别与编辑器执行必须分离。
+
+八、后续 AI 修改约束
+
+新增手势：
+只增加对应类别的注册规则和必要识别规则。
+
+新增识别能力：
+只修改 GestureRecognizer。
+
+修改触摸追踪：
+只修改 GestureInput。
+
+修改左手模式：
+只修改 GestureMode。
+
+修改笔画记录：
+只修改 GestureRecorder。
+
+修改编辑器操作：
+只修改 GestureActions。
+
+禁止：
+1. 在各个事件监听中直接堆叠手势判断。
+2. 重复注册触摸监听。
+3. 为每个手势单独创建一套触摸管理。
+4. 重复实现编辑器已有功能。
+5. 为临时测试增加永久性代码。
+6. 为尚未实现的功能创建无用变量和空函数。
+
+优先复用已有模块，以最少的代码实现功能。
+*/
+
+// 稳定渲染节点
+const beforeNode = document.createTextNode('');
+const selectionNode = document.createElement('span');
+const cursorNode = document.createElement('span');
+const afterNode = document.createTextNode('');
+selectionNode.id = 'selection';
+cursorNode.id = 'cursor';
+editor.append(beforeNode, selectionNode, cursorNode, afterNode);
+
+const state = {
+  text: '',
+  cursor: 0,
+  selectionStart: 0,
+  selectionEnd: 0,
+  composing: false
+};
+
+const clipboard = { text: '' };
+let toastTimer = null;
+let preSelectAll = null;
+
+function showToast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.remove('show', 'pop');
+  void toastEl.offsetWidth;
+  toastEl.classList.add('pop');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toastEl.classList.remove('pop');
+    toastEl.classList.add('show');
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 700);
+  }, 120);
+}
+
+function hasSelection() {
+  return state.selectionStart !== state.selectionEnd;
+}
+
+function getSelectionRange() {
+  return {
+    start: Math.min(state.selectionStart, state.selectionEnd),
+    end: Math.max(state.selectionStart, state.selectionEnd)
+  };
+}
+
+function clearSelection() {
+  state.selectionStart = state.cursor;
+  state.selectionEnd = state.cursor;
+}
+
+function setCursor(position) {
+  state.cursor = Math.max(0, Math.min(position, Array.from(state.text).length));
+  clearSelection();
+  render();
+}
+
+function replaceRange(start, end, value) {
+  const chars = Array.from(state.text);
+  const input = Array.from(value);
+  chars.splice(start, end - start, ...input);
+  state.text = chars.join('');
+  state.cursor = start + input.length;
+  clearSelection();
+  render();
+}
+
+function insertText(value) {
+  if (!value) return;
+  const range = getSelectionRange();
+  replaceRange(range.start, range.end, value);
+}
+
+function deleteText() {
+  if (hasSelection()) {
+    const range = getSelectionRange();
+    replaceRange(range.start, range.end, '');
+    return;
+  }
+  if (!state.cursor) return;
+  replaceRange(state.cursor - 1, state.cursor, '');
+}
+
+function render() {
+  const chars = Array.from(state.text);
+  const { start, end } = getSelectionRange();
+  beforeNode.textContent = chars.slice(0, start).join('');
+  afterNode.textContent = chars.slice(end).join('');
+  if (hasSelection()) {
+    selectionNode.textContent = chars.slice(start, end).join('');
+    selectionNode.style.display = 'inline';
+    cursorNode.style.display = 'none';
+  } else {
+    selectionNode.textContent = '';
+    selectionNode.style.display = 'none';
+    cursorNode.style.display = 'inline-block';
+  }
+}
+
+function getCursorScreenY() {
+  const node = hasSelection() ? selectionNode : cursorNode;
+  return node.getBoundingClientRect().top;
+}
+
+function restoreCursorScreenY(targetY) {
+  const node = hasSelection() ? selectionNode : cursorNode;
+  const nowY = node.getBoundingClientRect().top;
+  editor.scrollTop += nowY - targetY;
+}
+
+function resetInput() {
+  keyboard.value = anchor;
+  keyboard.setSelectionRange(1, 1);
+}
+
+function locateCursor(event) {
+  const range = document.caretRangeFromPoint(event.clientX, event.clientY);
+  if (!range || !editor.contains(range.startContainer)) {
+    setCursor(Array.from(state.text).length);
+    return;
+  }
+  const prefix = document.createRange();
+  prefix.setStart(editor, 0);
+  prefix.setEnd(range.startContainer, range.startOffset);
+  setCursor(Array.from(prefix.toString()).length);
+}
+
+// ======================================================
+// 输入法避让
+// 不改变编辑器窗口高度，只增加编辑区底部滚动空间。
+// 使用 visualViewport 获取系统输入法实际遮挡范围。
+// ======================================================
+
+function updateKeyboardAvoidance() {
+  const viewport = window.visualViewport;
+
+  if (!viewport || document.activeElement !== keyboard) {
+    editor.style.setProperty('--keyboard-space', '0px');
+    return;
+  }
+
+  const keyboardSpace = Math.max(
+    0,
+    window.innerHeight - viewport.height - viewport.offsetTop
+  );
+
+  editor.style.setProperty('--keyboard-space', keyboardSpace + 'px');
+
+  requestAnimationFrame(() => {
+    requestAnimationFrame(ensureCursorVisible);
+  });
+}
+
+// 让当前光标或选区避开系统输入法
+function ensureCursorVisible() {
+  if (document.activeElement !== keyboard) return;
+
+  const viewport = window.visualViewport;
+  const visibleTop = viewport ? viewport.offsetTop : 0;
+  const visibleBottom = viewport
+    ? viewport.offsetTop + viewport.height
+    : window.innerHeight;
+
+  const node = hasSelection() ? selectionNode : cursorNode;
+  const rect = node.getBoundingClientRect();
+
+  const margin = 24;
+  let delta = 0;
+
+  if (rect.bottom > visibleBottom - margin) {
+    delta = rect.bottom - (visibleBottom - margin);
+  } else if (rect.top < visibleTop + margin) {
+    delta = rect.top - (visibleTop + margin);
+  }
+
+  if (delta) {
+    editor.scrollTop += delta;
+  }
+}
+
+// 输入法打开、键盘区域变化时重新计算避让
+keyboard.addEventListener('focus', () => {
+  requestAnimationFrame(() => {
+    updateKeyboardAvoidance();
+    ensureCursorVisible();
+  });
+});
+
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', updateKeyboardAvoidance);
+  window.visualViewport.addEventListener('scroll', updateKeyboardAvoidance);
+}
+
+window.addEventListener('resize', updateKeyboardAvoidance);
+
+editor.addEventListener('click', event => {
+  if (suppressEditorClick) {
+    event.preventDefault();
+    return;
+  }
+  locateCursor(event);
+  resetInput();
+  // 点击编辑区只定位光标，不主动呼出系统输入法。
+});
+
+document.addEventListener('contextmenu', e => e.preventDefault());
+document.addEventListener('selectstart', e => e.preventDefault());
+
+document.addEventListener('gesturestart', e => e.preventDefault());
+document.addEventListener('gesturechange', e => e.preventDefault());
+document.addEventListener('gestureend', e => e.preventDefault());
+
+keyboard.addEventListener('compositionstart', () => { state.composing = true; });
+keyboard.addEventListener('compositionend', event => {
+  const value = keyboard.value.replace(anchor, '');
+  state.composing = false;
+  insertText(value || event.data || '');
+  resetInput();
+});
+keyboard.addEventListener('beforeinput', event => {
+  if (state.composing || event.isComposing) return;
+  if (event.inputType === 'deleteContentBackward') {
+    event.preventDefault();
+    deleteText();
+    resetInput();
+    return;
+  }
+  if (event.inputType === 'insertLineBreak' || event.inputType === 'insertParagraph') {
+    event.preventDefault();
+    insertText('\n');
+    resetInput();
+  }
+});
+keyboard.addEventListener('input', event => {
+  if (state.composing || event.isComposing) return;
+  const value = keyboard.value.replace(anchor, '');
+  if (value) insertText(value);
+  resetInput();
+});
+
+// ======================================================
+// GestureInput + GestureMode（最小实现）
+// 左手手指数量实时决定模式（可 1↔2↔3 切换）
+// 模式1：双指选区 + 画圆全选/取消全选 + 双击删除/剪切
+// 模式1：右侧下半屏画对号打开系统输入法
+// ======================================================
+const left = new Map();
+const right = new Map();
+let mode = 0;
+let selectActive = false;
+let upId = null, loId = null;
+let stroke = null;
+let strokes = [];
+let strokeMode = 0;
+
+let suppressEditorClick = false;
+
+// 第一分类：右侧下半屏双击删除，第二次短暂停留剪切
+let firstTap = null;
+const DOUBLE_TAP_WINDOW = 350;
+const CUT_HOLD_TIME = 160;
+
+// 第二分类：右手单指相对位移光标移动状态
+let cursorMove = null;
+let cursorMoveFrame = 0;
+const CURSOR_MOVE_SENSITIVITY = 2;
+
+function openSystemKeyboard() {
+  resetInput();
+
+  // 必须在真实触摸事件触发链中同步 focus，避免 iOS 丢失用户激活状态。
+  keyboard.focus({ preventScroll: true });
+
+  // 输入法弹出后再根据实际可视区域调整编辑区滚动位置。
+  requestAnimationFrame(() => {
+    updateKeyboardAvoidance();
+    ensureCursorVisible();
+  });
+}
+
+function textLen() {
+  return Array.from(state.text).length;
+}
+
+function clamp(p) {
+  return Math.max(0, Math.min(p | 0, textLen()));
+}
+
+function updateMode() {
+  const next = left.size;
+  if (next !== mode) {
+    if (selectActive) endSelect();
+    mode = next;
+  }
+}
+
+function endSelect() {
+  if (!selectActive) return;
+  selectActive = false;
+  upId = loId = null;
+  if (state.selectionStart >= state.selectionEnd) {
+    setCursor(Math.floor((state.selectionStart + state.selectionEnd) / 2));
+  } else {
+    render();
+  }
+}
+
+// 第一分类：单击退出选区，光标落在原选区结束位置
+function exitSelectionAtEnd(position) {
+  if (!hasSelection()) return;
+  setCursor(position);
+}
+
+// 第二分类：创建从真实光标原位置出发的临时复制体
+function startCursorMove(id) {
+  // 有选区时，先折叠到选区中点，再从该位置生成复制体
+  if (hasSelection()) {
+    const range = getSelectionRange();
+    setCursor(Math.floor((range.start + range.end) / 2));
+  }
+
+  const rect = cursorNode.getBoundingClientRect();
+  if (!rect.width && !rect.height) return;
+
+  const copy = document.createElement('span');
+  copy.className = 'cursor-copy';
+  copy.style.left = rect.left + 'px';
+  copy.style.top = rect.top + 'px';
+  document.body.appendChild(copy);
+
+  cursorNode.style.visibility = 'hidden';
+
+  cursorMove = {
+    id,
+    startX: right.get(id).x,
+    startY: right.get(id).y,
+    startLeft: rect.left,
+    startTop: rect.top,
+    copy
+  };
+
+  cursorMoveFrame = requestAnimationFrame(autoScrollCursorMove);
+}
+
+// 第二分类：拖动复制体到编辑器上下边缘时自动滚动
+function autoScrollCursorMove() {
+  if (!cursorMove) return;
+
+  const editorRect = editor.getBoundingClientRect();
+  const copyRect = cursorMove.copy.getBoundingClientRect();
+  const zone = 48;
+  let scroll = 0;
+
+  if (copyRect.top < editorRect.top + zone) {
+    scroll = -Math.min(12, Math.max(1, Math.ceil((editorRect.top + zone - copyRect.top) / 4)));
+  } else if (copyRect.bottom > editorRect.bottom - zone) {
+    scroll = Math.min(12, Math.max(1, Math.ceil((copyRect.bottom - (editorRect.bottom - zone)) / 4)));
+  }
+
+  if (scroll) editor.scrollTop += scroll;
+
+  cursorMoveFrame = requestAnimationFrame(autoScrollCursorMove);
+}
+
+// 根据复制体最终位置，定位文本中的真实光标
+function finishCursorMove(commit) {
+  if (!cursorMove) return;
+
+  cancelAnimationFrame(cursorMoveFrame);
+  cursorMoveFrame = 0;
+
+  const move = cursorMove;
+  cursorMove = null;
+
+  if (commit) {
+    const editorRect = editor.getBoundingClientRect();
+    const rect = move.copy.getBoundingClientRect();
+
+    // 复制体超出编辑器可视区域时，按最近的边缘位置定位
+    const x = Math.max(editorRect.left + 1, Math.min(rect.left, editorRect.right - 1));
+    const y = Math.max(editorRect.top + 1, Math.min(rect.top + rect.height / 2, editorRect.bottom - 1));
+
+    const range = document.caretRangeFromPoint(x, y);
+
+    if (range && editor.contains(range.startContainer)) {
+      const prefix = document.createRange();
+      prefix.setStart(editor, 0);
+      prefix.setEnd(range.startContainer, range.startOffset);
+      const position = Array.from(prefix.toString()).length;
+
+      move.copy.remove();
+      cursorNode.style.visibility = '';
+      setCursor(position);
+      return;
+    }
+  }
+
+  move.copy.remove();
+  cursorNode.style.visibility = '';
+  render();
+}
+
+function copySelection() {
+  if (!hasSelection()) return;
+  const r = getSelectionRange();
+  clipboard.text = Array.from(state.text).slice(r.start, r.end).join('');
+  showToast('已复制');
+}
+
+function pasteClipboard() {
+  if (!clipboard.text) return;
+  const y = getCursorScreenY();
+  insertText(clipboard.text);
+  showToast('已粘贴');
+  requestAnimationFrame(() => restoreCursorScreenY(y));
+}
+
+function selectAll() {
+  if (state.selectionStart === 0 && state.selectionEnd === textLen() && textLen() > 0) {
+    if (preSelectAll) {
+      state.selectionStart = preSelectAll.start;
+      state.selectionEnd = preSelectAll.end;
+      state.cursor = preSelectAll.cursor;
+      preSelectAll = null;
+      render();
+      showToast('已取消全选');
+    }
+    return;
+  }
+  preSelectAll = {
+    start: state.selectionStart,
+    end: state.selectionEnd,
+    cursor: state.cursor
+  };
+  state.selectionStart = 0;
+  state.selectionEnd = textLen();
+  state.cursor = state.selectionEnd;
+  render();
+  showToast('已全选');
+}
+
+function deleteSelection() {
+  if (!hasSelection()) return;
+  const r = getSelectionRange();
+  replaceRange(r.start, r.end, '');
+  showToast('已删除');
+}
+
+function cutSelection() {
+  if (!hasSelection()) return;
+  const r = getSelectionRange();
+  clipboard.text = Array.from(state.text).slice(r.start, r.end).join('');
+  replaceRange(r.start, r.end, '');
+  showToast('已剪切');
+}
+
+// 识别对号：先向右下，再向右上。
+// 只识别从右侧下半屏开始的轨迹。
+function isCheckMark(pts) {
+  if (pts.length < 5) return false;
+
+  let low = 0;
+  for (let i = 1; i < pts.length; i++) {
+    if (pts[i].y > pts[low].y) low = i;
+  }
+
+  if (low < 2 || low > pts.length - 3) return false;
+
+  const first = pts[0];
+  const bottom = pts[low];
+  const last = pts[pts.length - 1];
+
+  const firstDx = bottom.x - first.x;
+  const firstDy = bottom.y - first.y;
+  const secondDx = last.x - bottom.x;
+  const secondDy = bottom.y - last.y;
+
+  return (
+    firstDx > 12 &&
+    firstDy > 12 &&
+    secondDx > 18 &&
+    secondDy > 18 &&
+    last.x - first.x > 35 &&
+    bottom.y - first.y > 15 &&
+    bottom.y - last.y > 15
+  );
+}
+
+function classify(pts) {
+  if (pts.length < 3) return null;
+
+  const xs = pts.map(p => p.x), ys = pts.map(p => p.y);
+  const w = Math.max(...xs) - Math.min(...xs);
+  const h = Math.max(...ys) - Math.min(...ys);
+  const first = pts[0], last = pts[pts.length - 1];
+  const endDist = Math.hypot(last.x - first.x, last.y - first.y);
+  let len = 0;
+
+  for (let i = 1; i < pts.length; i++) {
+    len += Math.hypot(pts[i].x - pts[i-1].x, pts[i].y - pts[i-1].y);
+  }
+
+  // 对号优先于普通斜线识别
+  if (isCheckMark(pts)) return 'check';
+
+  if (w > 50 && h > 50 && endDist < Math.max(w, h) * 0.6 && len > (w + h) * 1.2) return 'circle';
+
+  if (w > 30 && h > 30) {
+    if (first.x > last.x && first.y < last.y) return 'diag-ru-ld';
+    if (first.x < last.x && first.y < last.y) return 'diag-lu-rd';
+  }
+
+  if (h > 40 && h > w * 1.5) return last.y < first.y ? 'up' : 'down';
+
+  return null;
+}
+
+function strokesCross(a, b) {
+  const p1 = a.pts[0], p2 = a.pts[a.pts.length-1];
+  const p3 = b.pts[0], p4 = b.pts[b.pts.length-1];
+  const cross = (o, p, q) => (p.x-o.x)*(q.y-o.y) - (p.y-o.y)*(q.x-o.x);
+  return cross(p1,p2,p3)*cross(p1,p2,p4) < 0 && cross(p3,p4,p1)*cross(p3,p4,p2) < 0;
+}
+
+function isCutSecond(pts) {
+  if (pts.length < 5) return false;
+  let low = 0;
+  for (let i = 1; i < pts.length; i++) if (pts[i].y > pts[low].y) low = i;
+  if (low < 2 || low > pts.length - 3) return false;
+  const a = pts[0], b = pts[low], c = pts[pts.length - 1];
+  return (b.x - a.x > 25 && b.y - a.y > 25 && c.x - b.x > 20 && b.y - c.y > 25);
+}
+
+function recognize() {
+  if (strokeMode !== 1) {
+    strokes = [];
+    return;
+  }
+
+  if (strokes.length === 1) {
+    const t = strokes[0].type;
+
+    if (t === 'check') {
+      // 画对号打开输入法，不设置关闭输入法的手势。
+      openSystemKeyboard();
+      strokes = [];
+      return;
+    }
+
+    if (t === 'circle') { selectAll(); strokes = []; return; }
+    if (t === 'up') { copySelection(); strokes = []; return; }
+    if (t === 'down') { pasteClipboard(); strokes = []; return; }
+  }
+
+  strokes = [];
+}
+
+document.addEventListener('touchstart', e => {
+  for (const t of e.changedTouches) {
+    const side = t.clientX < innerWidth / 2 ? 'left' : 'right';
+
+    if (side === 'left') {
+      left.set(t.identifier, {});
+    } else {
+      right.set(t.identifier, {
+        y: t.clientY, lastY: t.clientY, acc: 0,
+        x: t.clientX, lastX: t.clientX,
+        startX: t.clientX, startY: t.clientY,
+        t0: Date.now(), moved: false,
+        tapEligible: t.clientY >= innerHeight / 2,
+        tapSecond: !!firstTap && Date.now() - firstTap.time <= DOUBLE_TAP_WINDOW
+      });
+
+      // 第二分类：右手单指启动相对位移光标
+      if (mode >= 1 && right.size === 1 && !selectActive) {
+        stroke = {
+          id: t.identifier,
+          pts: [{ x: t.clientX, y: t.clientY }],
+          t0: Date.now()
+        };
+        strokeMode = mode;
+      }
+
+      // 第二次点击进入双击识别时，取消第一次点击的单击等待。
+      const tapInfo = right.get(t.identifier);
+      if (tapInfo.tapSecond && firstTap) {
+        clearTimeout(firstTap.timer);
+        firstTap = null;
+      }
+    }
+  }
+
+  updateMode();
+
+  // 第二分类：右手单指启动相对位移光标
+  if (mode === 2 && right.size === 1 && !selectActive) {
+    stroke = null;
+    strokes = [];
+    startCursorMove([...right.keys()][0]);
+  }
+
+  if (mode === 1 && right.size === 2 && !selectActive) {
+    // 双指操作优先，取消尚未完成的单指点击判定，避免与双指手势冲突。
+    if (firstTap) {
+      clearTimeout(firstTap.timer);
+      firstTap = null;
+    }
+
+    selectActive = true;
+    stroke = null;
+
+    if (!hasSelection()) {
+      state.selectionStart = state.cursor;
+      state.selectionEnd = state.cursor;
+    }
+
+    const arr = [...right.entries()].sort((a, b) => a[1].y - b[1].y);
+    upId = arr[0][0];
+    loId = arr[1][0];
+    render();
+  }
+
+  if (e.touches.length > 1) e.preventDefault();
+}, { passive: false });
+
+document.addEventListener('touchmove', e => {
+  for (const t of e.changedTouches) {
+    const info = right.get(t.identifier);
+
+    if (info) {
+      info.x = t.clientX;
+      info.y = t.clientY;
+
+      if (Math.hypot(t.clientX - info.startX, t.clientY - info.startY) > 10) {
+        info.moved = true;
+      }
+    }
+
+    // 第二分类：复制体只跟随手指相对按下点的位移
+    if (cursorMove && cursorMove.id === t.identifier) {
+      const dx = (t.clientX - cursorMove.startX) * CURSOR_MOVE_SENSITIVITY;
+      const dy = (t.clientY - cursorMove.startY) * CURSOR_MOVE_SENSITIVITY;
+      cursorMove.copy.style.left = (cursorMove.startLeft + dx) + 'px';
+      cursorMove.copy.style.top = (cursorMove.startTop + dy) + 'px';
+    }
+
+    if (stroke && stroke.id === t.identifier) {
+      stroke.pts.push({ x: t.clientX, y: t.clientY });
+    }
+  }
+
+  if (selectActive && mode === 1 && right.size === 2) {
+    const up = right.get(upId);
+    const lo = right.get(loId);
+
+    if (up && lo) {
+      up.acc += up.y - up.lastY;
+      lo.acc += lo.y - lo.lastY;
+      up.lastY = up.y;
+      lo.lastY = lo.y;
+
+      const su = Math.trunc(up.acc / 8);
+      const sl = Math.trunc(lo.acc / 8);
+
+      if (su || sl) {
+        up.acc -= su * 8;
+        lo.acc -= sl * 8;
+        state.selectionStart = clamp(state.selectionStart + su);
+        state.selectionEnd = clamp(state.selectionEnd + sl);
+        render();
+      }
+    }
+  }
+
+  if (e.touches.length > 1 || selectActive || cursorMove) e.preventDefault();
+}, { passive: false });
+
+document.addEventListener('touchend', e => {
+  for (const t of e.changedTouches) {
+    if (cursorMove && cursorMove.id === t.identifier) {
+      finishCursorMove(true);
+    }
+
+    const info = right.get(t.identifier);
+
+    // 第一分类：右侧下半屏单指点击取消选区；双击仍用于删除/剪切。
+    if (info && mode === 1 && right.size === 1 && info.tapEligible && !info.moved) {
+      if (info.tapSecond) {
+        if (Date.now() - info.t0 >= CUT_HOLD_TIME) {
+          cutSelection();
+        } else {
+          deleteSelection();
+        }
+        firstTap = null;
+      } else {
+        firstTap = {
+          time: Date.now(),
+          timer: setTimeout(() => {
+            if (firstTap && hasSelection()) {
+              exitSelectionAtEnd(Math.max(state.selectionStart, state.selectionEnd));
+            }
+            firstTap = null;
+          }, DOUBLE_TAP_WINDOW)
+        };
+      }
+    } else if (info) {
+      if (firstTap) {
+        clearTimeout(firstTap.timer);
+        firstTap = null;
+      }
+    }
+
+    if (stroke && stroke.id === t.identifier) {
+      if (!info || !info.tapEligible || info.moved) {
+        const type = classify(stroke.pts);
+
+        // 对号只允许从右侧下半屏开始，且必须属于第一分类。
+        const isLowerCheck = type === 'check' &&
+          info &&
+          info.startY >= innerHeight / 2 &&
+          strokeMode === 1;
+
+        strokes.push({
+          type: isLowerCheck ? 'check' : (type === 'check' ? 'raw' : (type || 'raw')),
+          pts: stroke.pts,
+          t: Date.now()
+        });
+
+        strokes = strokes.filter(s => Date.now() - s.t < 900);
+        recognize();
+      }
+
+      stroke = null;
+    }
+
+    left.delete(t.identifier);
+    right.delete(t.identifier);
+  }
+
+  updateMode();
+
+  if (selectActive && (mode !== 1 || right.size !== 2)) {
+    endSelect();
+  }
+});
+
+document.addEventListener('touchcancel', e => {
+  for (const t of e.changedTouches) {
+    if (cursorMove && cursorMove.id === t.identifier) {
+      finishCursorMove(false);
+    }
+
+    if (stroke && stroke.id === t.identifier) stroke = null;
+
+    left.delete(t.identifier);
+    right.delete(t.identifier);
+  }
+
+  updateMode();
+
+  if (selectActive && (mode !== 1 || right.size !== 2)) {
+    endSelect();
+  }
+});
+
+resetInput();
+render();
+</script>
+</body>
+</html>
